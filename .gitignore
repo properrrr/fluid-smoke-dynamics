@@ -1,2 +1,9 @@
 build/
 vise/
+dx/
+sdk/
+gen/
+*.obj
+*.o
+/*.asi
+/*-Full.zip*

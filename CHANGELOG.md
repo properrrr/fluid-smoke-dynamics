@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.1.14-proper.1
+
+- Added a VISE camera fallback for DLSS with Ray Reconstruction disabled.
+- Replaced the VISE settings pages with a standalone panel for live adjustments while driving.
+- Added autosave, session undo, default restoration and adjustable panel scale.
+- Bundled both plugins and both settings files in a drag-and-drop ZIP.
+
+## Upstream history
+
+This fork uses the 4.1.14 engine. The 4.1.15 entry below documents the upstream VISE menu.
+
 ## 4.1.15
 
 - The menu is reorganized. The Simple page holds what most players change: Main, Presets, Smoke Look, Dust and Snow, Light, Other Vehicles. Everything else is on the Advanced page. Settings that can cause trouble are under Experimental, settings that hardly change the smoke are last, under Little Effect.
@@ -300,3 +311,4 @@ Checked against photos and video frames of real tire smoke:
 
 ## 2.0
 - First version: volumetric simulation connected to LMB's DLSS, stock smoke removed.
+

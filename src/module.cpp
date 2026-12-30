@@ -2,7 +2,7 @@
 //  - game side: reads the car, its wheels, nearby cars and the camera (VISE tick)
 //  - image side: steps into the launcher's DLSS call and adds the simulated smoke
 //  - stock tire smoke: replaced by an effect that does not exist, so the game shows nothing
-//  - settings: Fluid Smoke Dynamics.ini, read again when it changes. Fluid Smoke Dynamics Menu.asi writes it from the ViSE menu
+//  - settings: Fluid Smoke Dynamics.ini, read again when it changes. Fluid Smoke Dynamics Menu.asi writes it from the standalone settings panel
 #include "version.hpp"
 #include <vise.hpp>
 #include <vise_game.hpp>
@@ -58,7 +58,9 @@ void read_settings(){static const auto p=settings_file(folder_);std::error_code 
  Conf n=effective(parse_ini(f));ini_seen=t;take_settings(n);write_log("settings read%s",n.o.maxReal?" (MAX Realism)":"");}
 void work(){for(;;){{std::unique_lock g(jmx);jcv.wait_for(g,std::chrono::seconds(1),[]{return worker_ends||!lines.empty()||!errands.empty();});if(worker_ends)break;}work_off();static double next=0;if(const double t=seconds_now();t>=next){next=t+1;try{read_settings();}catch(...){}}}work_off();}
 // ---------------------------------------------------------------- game -> image exchange
-struct Packet{Scene s;V cam;double t=0;uint64_t n=0;float rate=1;}; // rate: game time that passes per second on the clock
+// Camera rotation order 2 (ZXY), radians. FOV in degrees. Reverse Z as in upstream essai.cpp.
+struct Pose {V rot{}; float fov=0,nearZ=.1f,farZ=5000;bool valid=false;};
+struct Packet{Scene s;V cam;Pose pose;double t=0;uint64_t n=0;float rate=1;}; // rate: game time that passes per second on the clock
 std::array<Packet,16> hist;uint64_t nb=0;std::mutex hmx;
 std::atomic<double> drawn{-1e9},seen_eval{-1e9};std::atomic<bool> ready{false},broken{false};
 // ---------------------------------------------------------------- game side
@@ -408,7 +410,20 @@ void game_frame(float real){records.new_frame();script.begin();slow_done=false;s
  static double t_last=-1;if(!c.active){t_last=-1;return;}
  // The clock on the wall runs on in a pause. What is known of the wheels is as old as it was, so nothing starts anew when the game goes on.
  if(t_last>=0){const double gap=t-t_last,away=dt<=0?gap:gap>.25&&passed_ms>=0&&passed_ms<500?gap-real:0;if(away>0)for(auto&x:tracked_all)x.second.vu+=away;}t_last=t;
- auto hand_over=[&](const Scene&s){Packet p;p.s=s;p.t=t;p.rate=rate_now;auto cam=ask_game<vise::Vec3>("CAMERA::GET_FINAL_RENDERED_CAM_COORD");p.cam=cam?vv(*cam):V{};std::lock_guard g(hmx);p.n=++nb;hist[nb%16]=std::move(p);};
+ auto hand_over=[&](const Scene&s){Packet p;p.s=s;p.t=t;p.rate=rate_now;
+ auto cam=ask_game<vise::Vec3>("CAMERA::GET_FINAL_RENDERED_CAM_COORD");auto rot=ask_game<vise::Vec3>("CAMERA::GET_FINAL_RENDERED_CAM_ROT",2);
+ auto fov=ask_game<float>("CAMERA::GET_FINAL_RENDERED_CAM_FOV");
+ if(!cam||!rot||!fov||!bon(vv(*cam))||!bon(vv(*rot))||!(*fov>1&&*fov<179)){
+  cam=ask_game<vise::Vec3>("CAMERA::GET_GAMEPLAY_CAM_COORD");
+  rot=ask_game<vise::Vec3>("CAMERA::GET_GAMEPLAY_CAM_ROT",2);
+  fov=ask_game<float>("CAMERA::GET_GAMEPLAY_CAM_FOV");
+ }
+ p.cam=cam?vv(*cam):V{};
+ if(cam&&rot&&fov){
+  p.pose={vv(*rot),*fov,ask_game<float>("CAMERA::GET_FINAL_RENDERED_CAM_NEAR_CLIP").value_or(.1f),
+   ask_game<float>("CAMERA::GET_FINAL_RENDERED_CAM_FAR_CLIP").value_or(5000.f),true};
+ }
+ std::lock_guard g(hmx);p.n=++nb;hist[nb%16]=std::move(p);};
  if(dt<=0&&a_last){Scene s=latest;s.dt=0;hand_over(s);return;}   // paused: nothing moves, only the camera may
  const bool in_air=t-drawn.load()<2;   // smoke to be seen: only then do people, objects and lamps matter to it
  auto ped=ask_game<Ent>("PLAYER::PLAYER_PED_ID");Scene s;s.dt=dt;bool ok=false;finder_state(c.o);
@@ -456,6 +471,20 @@ void tire_log(const Scene&s,const Options&o,float dt,double t){static double nex
    snprintf(b,sizeof b,"%02d:%02d:%02d.%03d,%.2f,%s,%.0f,%.1f,%.1f,%s,%.2f,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,%.3f,%s\n",c.wHour,c.wMinute,c.wSecond,c.wMilliseconds,played,mine?"own car":id_text(id).c_str(),len(v.center-s.own_car.center),len(v.velocity)*3.6f,dt*1000,N[k],w.lon,w.side,w.angle*57.3f,k<2?w.steer*57.3f:0.f,k<2&&w.aimed?w.trust:1.f,z.load[k],a,sc,sp,hot?h.skin[k]:0.f,hot?h.core[k]:0.f,hot?h.smoke[k]:0.f,a<=.02f&&sc<=.02f&&hot&&h.smoke[k]>.004f?"grips, the rest fades":WHY[z.why[k]]);all+=b;n++;}};
  if(s.own_car.id)put(s.own_car.id,s.own_car,true);std::vector<std::pair<float,const Vehicle*>> d;for(auto&v:s.others)if(v.id&&!v.tires.empty())d.push_back({len(v.center-s.own_car.center),&v});std::sort(d.begin(),d.end(),[](auto&a,auto&b){return a.first<b.first;});for(size_t i=0;i<d.size()&&i<3;i++)put(d[i].second->id,*d[i].second,false);
  const bool first=!begun;begun=true;later([x=std::move(all),first]{std::ofstream f(folder_/L"Fluid Smoke Dynamics Tires.csv",first?std::ios::trunc:std::ios::app);f<<x;});}
+inline bool projectPose(const Pose&p,V pos,float aspect,Camera&c){
+ if(!p.valid||!bon(pos)||!bon(p.rot)||!(p.fov>1&&p.fov<179&&aspect>.1f&&aspect<10))return false;
+ constexpr float rad=0.017453292519943295f;
+ float pitch=p.rot.x,roll=p.rot.y,yaw=p.rot.z;
+ V right{std::cos(yaw),std::sin(yaw),0};
+ V forward{-right.y*std::cos(pitch),right.x*std::cos(pitch),std::sin(pitch)};
+ V up=cross(right,forward);
+ c.vz=1;c.pos=pos;c.forward=forward;c.rightward=right*std::cos(roll)-up*std::sin(roll);c.upper=cross(c.rightward,forward);
+ c.py=1/std::tan(p.fov*.5f*rad);c.px=c.py/aspect;
+ float n=p.nearZ>.001f&&p.nearZ<10?p.nearZ:.1f;
+ float f=p.farZ>10&&p.farZ<1e7f?p.farZ:5000.f;
+ c.a=n*f/(f-n);c.b=-n/(f-n);return true;
+}
+
 void VISE_CALL tick(void*,double dt){if(!host_.has_natives()||!(dt>0))return;static double ref=0;try{game_frame(float(std::min(dt,.1)));}catch(...){if(!ref)write_log("error on the game side");ref=1;}}
 // ---------------------------------------------------------------- image side
 using Eval=unsigned(*)(ID3D12GraphicsCommandList*,const void*,void*,void*);Eval original_eval=nullptr;
@@ -466,14 +495,25 @@ struct MapEntry{void*p;template<class F>F f(int i){return ((F*)*(void***)p)[i];}
  unsigned u(const char*n){unsigned r=0;return f<unsigned(*)(void*,const char*,unsigned*)>(12)(p,n,&r)==1?r:0;}void put_on(const char*n,void*r){f<void(*)(void*,const char*,void*)>(1)(p,n,r);}};
 std::atomic<bool> ending{false};Engine&engine=*new Engine; /* its images are not given back while a closing game takes everything apart anyway */ float heat_known(Id id,int i){return engine.tread_heat(id,i);}bool tire_heat_known(Id id,Engine::TireState&o){return engine.tire_state(id,o);}std::mutex rmx;std::atomic<int> state_{0};thread_local int depth_=0;double t_img=0;float mv[4][4],mc[4][4];double t_mat=-1e9;uint64_t seen_n=0;double t_n=0;uint64_t frames_done=0;double cpu=0;
 void say_once(const char*c,const char*f,...){static std::mutex m;static std::unordered_map<std::string,int> d;std::lock_guard g(m);if(d[c]++)return;char b[400];va_list a;va_start(a,f);vsnprintf(b,400,f,a);va_end(a);write_log("%s",b);}
-bool camera(MapEntry k,Camera&c){double t=seconds_now();auto*a=(float*)k.ptr("WorldToViewMatrix"),*b=(float*)k.ptr("ViewToClipMatrix");if(a&&b){memcpy(mv,a,64);memcpy(mc,b,64);t_mat=t;}else if(t-t_mat>.15){say_once("cam","no camera in the DLSS call (is Ray Reconstruction off?): no smoke");return false;}
+bool camera(MapEntry k,Camera&c){double t=seconds_now();auto*a=(float*)k.ptr("WorldToViewMatrix"),*b=(float*)k.ptr("ViewToClipMatrix");if(a&&b){memcpy(mv,a,64);memcpy(mc,b,64);t_mat=t;}else if(t-t_mat>.15){return false;}
  float w=mc[2][3];if(std::abs(std::abs(w)-1)>.01f||mc[0][0]<=0||mc[1][1]<=0)return false;V r{mv[0][0],mv[1][0],mv[2][0]},u{mv[0][1],mv[1][1],mv[2][1]},f{mv[0][2],mv[1][2],mv[2][2]};if(std::abs(len(r)-1)>.02f||std::abs(len(f)-1)>.02f)return false;
  c.pos=(r*mv[3][0]+u*mv[3][1]+f*mv[3][2])*-1.f;c.rightward=r;c.upper=u;c.forward=f*w;c.px=mc[0][0];c.py=mc[1][1];c.a=mc[3][2];c.b=mc[2][2]/w;c.vz=w;look_x=c.forward.x;look_y=c.forward.y;return bon(c.pos)&&c.a!=0;}
 // The game prepares the next frame while this one is rendered: use the reading whose camera matches.
 double usual_tick=1/60.;
 // How much game time this picture stands for. Steps too short for the simulation are saved up until they make a whole one, so very slow motion is as slow as it should be.
 float picture_step(float real,bool pause,float rate,float speed){static float owed=0;if(pause)return 0;const float dt=owed+real*rate;if(dt*std::clamp(speed,.1f,3.f)<.001f){owed=dt;return 0;}owed=0;return std::min(dt,.12f);} /* the air takes at most .05 s of it at once (prepare), the tires all of it */
-bool choose(const Camera&c,Scene&s,bool&pause,float&rate){std::lock_guard g(hmx);if(!nb)return false;double t=seconds_now();if(seen_n!=nb){if(t-t_n<.25)usual_tick+=(std::min(t-t_n,.1)-usual_tick)*.2;seen_n=nb;t_n=t;}rate=hist[nb%16].rate;pause=rate<=0||t-t_n>std::max(.05,3.5*usual_tick);const Packet*m=nullptr;float md=1e9f;
+bool choose(Camera&c,Scene&s,bool&pause,float&rate,bool matrix,float aspect){std::lock_guard g(hmx);if(!nb)return false;double t=seconds_now();if(seen_n!=nb){if(t-t_n<.25)usual_tick+=(std::min(t-t_n,.1)-usual_tick)*.2;seen_n=nb;t_n=t;}rate=hist[nb%16].rate;pause=rate<=0||t-t_n>std::max(.05,3.5*usual_tick);if(!matrix){
+  // Use a single tick for both vehicle geometry and the camera.
+  const Packet& p=hist[nb%16];
+  if(t-p.t>.25||!projectPose(p.pose,p.cam,aspect,c)){
+   say_once("badpose","NoRR: invalid or stale game camera; skipping frame");return false;
+  }
+  s=p.s;look_x=c.forward.x;look_y=c.forward.y;
+  say_once("pose","NoRR: VISE camera active, FOV %.2f aspect %.4f",p.pose.fov,aspect);
+  return true;
+ }
+ say_once("matrix","DLSS camera matrices active");
+ const Packet*m=nullptr;float md=1e9f;
  for(uint64_t i=0;i<(pause?1:8)&&i<nb;i++){auto&p=hist[(nb-i)%16];float d=len(p.cam-c.pos);if(d<md-.002f){md=d;m=&p;}}if(!m)return false;
  say_once("cal","image and game cameras: %.2f m apart, using the reading from %llu frames ago",md,(unsigned long long)(nb-m->n));if(md>40)return false;s=m->s;
  float v=len(s.own_car.velocity);if(!pause&&v>2){V d=s.own_car.velocity*(1/v);const float far_=v*.06f*std::min(rate,1.f);float k=std::clamp(dot(c.pos-m->cam,d),-far_,far_);V o=d*k;s.own_car.center=s.own_car.center+o;for(auto&r:s.wheel_)r=r+o;}return true;}
@@ -507,8 +547,9 @@ bool draw(ID3D12GraphicsCommandList*l,MapEntry k,bool forward,ID3D12Resource*&st
  auto*co=(ID3D12Resource*)k.res("Color"),*de=(ID3D12Resource*)k.res("Depth");if(!co||!de){if(forward&&smoking)missed[IMAGES]++;return false;}if(forward){seen_eval=seconds_now();say_once("ap","first DLSS call received");}
  Conf c;{std::lock_guard g(cmx);c=conf;}if(!c.active||broken)return false;ap=c.after_dlss;if(forward==c.after_dlss)return false;const auto without=[&](Miss m){if(smoking)missed[m]++;return false;};if(smoking)pictures++;
  int e=state_.load();if(e==0){ComPtr<ID3D12Device> d;if(FAILED(l->GetDevice(IID_PPV_ARGS(&d))))return false;state_=1;{std::lock_guard g(threads.m);if(ending)return false;threads.starter=std::thread([d]{bool r=false;try{r=engine.init(d.Get());}catch(...){}if(r){write_log("smoke engine ready");state_=2;ready=true;}else{write_log("smoke engine failed: %s",engine.error_text.c_str());broken=true;}});}return without(STARTING);}if(e!=2)return without(STARTING);
- double t0=seconds_now();std::lock_guard g(rmx);Camera cam;Scene s;bool pause=false;float rate=1;if(!camera(k,cam))return without(CAMERA);static uint32_t offs=off_no;if(offs!=off_no){offs=off_no;engine.wipe();write_log("switched off and on: all smoke, haze and measured light was thrown away");}if(!choose(cam,s,pause,rate))return without(PLACE);if(const uint32_t no=finder_no;!c.o.finder||s.finder!=no){open_air(s);s.finder=no;} /* found before it was switched off */
+ double t0=seconds_now();std::lock_guard g(rmx);Camera cam;Scene s;bool pause=false;float rate=1;const bool matrix=camera(k,cam)&&bon(cam.forward)&&bon(cam.upper)&&bon(cam.rightward)&&std::isfinite(cam.a)&&std::isfinite(cam.b)&&std::isfinite(cam.px)&&std::isfinite(cam.py);static uint32_t offs=off_no;if(offs!=off_no){offs=off_no;engine.wipe();write_log("switched off and on: all smoke, haze and measured light was thrown away");}
  UINT W=k.u("DLSS.Render.Subrect.Dimensions.Width"),H=k.u("DLSS.Render.Subrect.Dimensions.Height");auto dc=co->GetDesc(),dd=de->GetDesc();if(!W||!H){W=UINT(dc.Width);H=dc.Height;}if(W>dc.Width||H>dc.Height||W>dd.Width||H>dd.Height||dc.SampleDesc.Count>1||dd.SampleDesc.Count>1||W<64||H<64){say_once("size","unexpected sizes, no smoke");return without(SIZES);}
+ if(!choose(cam,s,pause,rate,matrix,float(W)/H))return without(matrix?PLACE:CAMERA);if(const uint32_t no=finder_no;!c.o.finder||s.finder!=no){open_air(s);s.finder=no;} /* found before it was switched off */
  const float whole=float(std::clamp(t0-t_img,0.,.12)),shown=std::min(whole,.05f);float dt=whole;t_img=t0;if(pause)dt=0;s.clock=std::min(dt,shown);dt=s.dt=picture_step(dt,pause,rate,c.o.speed); /* the smoke lives in game time; only the measuring of the light goes by the clock */ engine.reg=c.r;engine.opt=c.o;engine.iter=UINT(c.iter);engine.guides={};
  {auto&u=engine.guides;u.albedo=guide(k,"DLSS.Input.DiffuseAlbedo",W,H);u.specular=guide(k,"DLSS.Input.SpecularAlbedo",W,H);u.normals=guide(k,"GBuffer.Normals",W,H);u.packed=k.u("DLSS.Roughness.Mode")==1;if(!u.packed)u.roughness=guide(k,"GBuffer.Roughness",W,H);
   say_once("guides","from the game: surface color %s, reflectance %s, normals %s, roughness %s; night %.2f",u.albedo?"yes":"NO (light is estimated)",u.specular?"yes":"no",u.normals?"yes":"no",u.packed?"in normals":u.roughness?"yes":"no",s.night_);}
@@ -553,7 +594,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1*host,vise_plugin_info_v1*info){
  if(host->abi_major!=1||host->abi_minor<1||host->size<offsetof(vise_host_api_v1,resolve_native_name)+sizeof(host->resolve_native_name))return VISE_ERR_ABI_MISMATCH;
  if(host_)return VISE_ERR_ALREADY_REGISTERED;if(auto s=vise::fill_info(info,"fluid-smoke-dynamics",SMOKE_VERSION_FULL,"fluid-smoke-dynamics");s!=VISE_OK)return s;info->abi_minor=1;
  wchar_t b[1024];GetModuleFileNameW(own_dll,b,1024);folder_=std::filesystem::path(b).parent_path();host_=a;if(auto s=a.register_tick(tick,nullptr,&tick_h);s!=VISE_OK){host_=vise::Host(nullptr);return s;}
- write_log("Fluid Smoke Dynamics " SMOKE_VERSION " loaded in %s",launcher()[0]=='l'?"an unknown launcher":launcher());read_settings();{std::lock_guard g(threads.m);threads.files=std::thread(work);threads.waiter=std::thread(wait_for_dlss);}real_lights.note=[](const std::string&s){write_log("%s",s.c_str());};real_lights.start(own_dll);game_sun.note=real_lights.note;game_sun.start(own_dll);return VISE_OK;}
+ write_log("Fluid Smoke Dynamics " SMOKE_VERSION " Proper NoRR Test 1 loaded in %s",launcher()[0]=='l'?"an unknown launcher":launcher());read_settings();{std::lock_guard g(threads.m);threads.files=std::thread(work);threads.waiter=std::thread(wait_for_dlss);}real_lights.note=[](const std::string&s){write_log("%s",s.c_str());};real_lights.start(own_dll);game_sun.note=real_lights.note;game_sun.start(own_dll);return VISE_OK;}
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1*host){if(host_.get()!=host)return;ending=true;broken=true;if(eval_slot)InterlockedCompareExchangePointer(eval_slot,(void*)original_eval,(void*)&detour);else if(original_eval)MH_DisableHook(MH_ALL_HOOKS);(void)host_.unregister_tick(tick_h);host_=vise::Host(nullptr);real_lights.end();game_sun.end();{std::lock_guard g(jmx);worker_ends=true;}jcv.notify_all();ends_cv.notify_all();std::thread a,b,c;{std::lock_guard g(threads.m);a.swap(threads.files);b.swap(threads.waiter);c.swap(threads.starter);}for(auto*x:{&b,&c,&a})if(x->joinable())x->join();work_off();}
 #ifdef SMOKE_TAP
 extern "C" __declspec(dllexport) void test_lines(int n){for(int i=1;i<=n;i++)write_log("test line %d",i);}
